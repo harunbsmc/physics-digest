@@ -10,7 +10,7 @@ A small Linux desktop app that reads the new arXiv listings every day, lets Clau
 
 arXiv posts dozens of papers a day in each category. Physics Digest turns that into a short daily list:
 
-- **Picks**: Claude reads the day's new titles and abstracts and chooses a handful for *you*, based on a short profile you write. Not only papers close to your own research, but also conceptually interesting ones and good reviews or lecture notes you can actually follow. Each pick comes with a one-line reason and a difficulty level (Easy, Medium, Advanced).
+- **Picks**: Claude skims every new paper of the day, reads the promising ones in full, and ranks the best eight for *you*, based on a short profile you write and on what you save or delete. Not only papers close to your own research, but also conceptually interesting ones and good reviews or lecture notes you can actually follow. Each pick comes with a one-line reason and a difficulty level (Easy, Medium, Advanced).
 - **For you**: the best keyword matches of the day that Claude didn't already pick.
 - **News**: a couple of stories a day from physics news feeds such as Quanta Magazine and APS Physics.
 - **Saved**: your reading list.
@@ -77,6 +77,7 @@ physics-digest               open the window
 physics-digest --tab NAME    open on a tab: picks, foryou, news, saved
 physics-digest --refresh     ask the background service to check now
 physics-digest --restore     bring back the latest day's deleted items
+physics-digest --recurate    choose the latest day's picks again (e.g. after editing your profile)
 physics-digest --reset       forget everything and start fresh
 physics-digest --daemon      run the background service (started automatically at login)
 physics-digest --quit        stop the background service
@@ -99,24 +100,26 @@ physics-digest --quit        stop the background service
 | `min_score` | Minimum keyword score for "For you". |
 | `news_feeds` | Name → RSS/Atom URL. |
 | `claude_summary` | Use Claude for daily picks (`true`/`false`). |
-| `claude_picks` | Picks per day (default 5). |
+| `claude_picks` | Picks per day (default 8), ranked by Claude. |
+| `claude_shortlist` | How many papers Claude reads in full before choosing (default 25). |
 | `foryou_per_day` | "For you" items per day (default 3). |
 | `news_per_day` | News items per day (default 2). |
 | `check_every_hours` | How often the service checks (default 3). |
 | `papers_dir` | Where PDFs are downloaded (default `~/Papers`). |
 | `ask_claude_url` | URL opened by Ask Claude; `{prompt}` is replaced by the message. Use `claude://claude.ai/new?q={prompt}` to open the Claude desktop app instead of the browser. |
 
-Changes are picked up at the next check.
+Changes are picked up at the next check. After editing your profile, `physics-digest --recurate` applies it to the latest day right away.
 
 ## How it works
 
-- arXiv publishes new listings once per weekday (no announcements on weekends and some holidays), so most days bring one batch. The service reads the arXiv RSS feeds, scores each new paper by your keywords and authors, and, if Claude is available, sends the titles and the start of each abstract together with your profile to `claude -p` to choose the picks.
+- arXiv publishes new listings once per weekday (no announcements on weekends and some holidays), so most days bring one batch. The service reads the arXiv RSS feeds and scores each new paper by your keywords and authors (this drives "For you").
+- If Claude Code is available, picks are chosen in two steps with `claude -p`. First Claude skims *every* new paper (title and first sentence) and shortlists the promising ones, so nothing is filtered out by keywords. Then it reads the shortlist's full abstracts, where the key result often is, and returns a ranked list with a reason and a level for each pick. Your profile, plus the titles of papers you recently saved and picks you deleted, are included so the selection adapts to you over time.
 - Everything is stored locally in `~/.local/share/physics-digest/items.db` (SQLite). Deleted items are remembered so they don't come back.
 - The background service has no GUI libraries loaded; the window is a separate process that exits when you close it.
 
 ## Privacy
 
-Physics Digest talks to arXiv, your news feeds and, if you use Claude features, to Claude through your own Claude Code installation. What is sent to Claude: your profile and the titles and abstracts of new papers (for Picks), or one paper's details (for Explain and Ask Claude). Nothing else leaves your computer, and there is no telemetry.
+Physics Digest talks to arXiv, your news feeds and, if you use Claude features, to Claude through your own Claude Code installation. What is sent to Claude: your profile, the titles of papers you saved or deleted, and the titles and abstracts of new papers (for Picks), or one paper's details (for Explain and Ask Claude). Nothing else leaves your computer, and there is no telemetry.
 
 ## Uninstall
 

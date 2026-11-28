@@ -10,6 +10,7 @@
   physics-digest --fetch-once  fetch once in the terminal and print what was found
   physics-digest --version     print the version
   physics-digest --restore     bring back everything you deleted from the latest day's items
+  physics-digest --recurate    let Claude choose the latest day's picks again (e.g. after editing your profile)
   physics-digest --reset       forget everything (also deleted items) and start completely fresh
 """
 import html, json, os, re, shutil, sqlite3, subprocess, sys, threading, time
@@ -19,7 +20,7 @@ import xml.etree.ElementTree as ET
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/physics-digest/config.json")
 DB = os.path.join(HOME, ".local/share/physics-digest/items.db")
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 ICON = os.path.join(HOME, ".local/share/icons/physics-digest.svg")
 CACHE = os.path.join(HOME, ".cache/physics-digest")
 SELF = os.path.realpath(__file__)
@@ -34,12 +35,12 @@ DEFAULTS = {
     "news_feeds": {},
     "profile": "A physics graduate student working on quantum field theory.",
     "claude_summary": False,
-    "claude_picks": 5,
+    "claude_picks": 8,
+    "claude_shortlist": 25,
     "foryou_per_day": 3,
     "news_per_day": 2,
     "papers_dir": "~/Papers",
     "ask_claude_url": "https://claude.ai/new?q={prompt}",
-    "claude_pool": 200,
     "check_every_hours": 3,
     "startup_delay_seconds": 60,
     "max_news_notifications": 3,
@@ -80,7 +81,8 @@ class Store:
         """)
         for col, typ in (("featured", "INTEGER DEFAULT 0"), ("dismissed", "INTEGER DEFAULT 0"),
                          ("saved", "INTEGER DEFAULT 0"), ("note", "TEXT DEFAULT ''"),
-                         ("explain", "TEXT DEFAULT ''"), ("bibtex", "TEXT DEFAULT ''")):
+                         ("explain", "TEXT DEFAULT ''"), ("bibtex", "TEXT DEFAULT ''"),
+                         ("pick_rank", "INTEGER DEFAULT 0")):
             try:
                 self.db.execute(f"ALTER TABLE items ADD COLUMN {col} {typ}")
             except sqlite3.OperationalError:
@@ -98,10 +100,38 @@ class Store:
             self.db.commit()
             return cur.rowcount == 1
 
-    def set_pick(self, item_id, why, level):
+    def set_pick(self, item_id, why, level, rank=0):
         with self.lock:
-            self.db.execute("UPDATE items SET pick=1, why=?, level=? WHERE id=?", (why, level, item_id))
+            self.db.execute("UPDATE items SET pick=1, featured=0, why=?, level=?, pick_rank=? WHERE id=?",
+                            (why, level, rank, item_id))
             self.db.commit()
+
+    def clear_picks(self, ids):
+        with self.lock:
+            self.db.executemany("UPDATE items SET pick=0, why='', level='', pick_rank=0 WHERE id=?",
+                                [(i,) for i in ids])
+            self.db.commit()
+
+    def feedback(self, n=15):
+        """Titles the reader saved (liked) and picks they deleted (not interested), newest first."""
+        with self.lock:
+            liked = [r[0] for r in self.db.execute(
+                "SELECT title FROM items WHERE saved=1 AND kind='paper' ORDER BY added DESC LIMIT ?", (n,))]
+            disliked = [r[0] for r in self.db.execute(
+                "SELECT title FROM items WHERE dismissed=1 AND pick=1 ORDER BY added DESC LIMIT ?", (n,))]
+        return liked, disliked
+
+    def latest_papers(self):
+        """All papers (not deleted) from the most recent day that brought papers."""
+        with self.lock:
+            r = self.db.execute("SELECT MAX(added) FROM items WHERE kind='paper'").fetchone()[0]
+            if not r:
+                return []
+            t = time.localtime(r)
+            start = time.mktime((t.tm_year, t.tm_mon, t.tm_mday, 0, 0, 0, 0, 0, -1))
+            rows = self.db.execute("SELECT * FROM items WHERE kind='paper' AND dismissed=0 "
+                                   "AND added>=? AND added<?", (start, start + 86400)).fetchall()
+        return [dict(r) for r in rows]
 
     def set_featured(self, item_id):
         with self.lock:
@@ -182,7 +212,10 @@ class Store:
         if search:
             where += " AND (title LIKE ? OR summary LIKE ? OR authors LIKE ? OR tags LIKE ? OR note LIKE ?)"
             args = ["%" + search + "%"] * 5
-        order = "CAST(added/86400 AS INTEGER) DESC, pick DESC, score DESC, added DESC"
+        if tab == "picks":
+            order = "CAST(added/86400 AS INTEGER) DESC, pick_rank ASC, score DESC"
+        else:
+            order = "CAST(added/86400 AS INTEGER) DESC, pick DESC, score DESC, added DESC"
         with self.lock:
             return self.db.execute(
                 f"SELECT * FROM items WHERE {where} ORDER BY {order} LIMIT 300", args).fetchall()
@@ -308,33 +341,9 @@ def run_fetch(cfg, store, log=print):
             if store.add(d):
                 new["papers"].append(d)
 
-    # Claude picks
+    # Claude picks (two stages: skim everything, then read the shortlist in full)
     if cfg.get("claude_summary") and new["papers"] and shutil.which("claude"):
-        pool = sorted(new["papers"], key=lambda p: -p["score"])[: cfg["claude_pool"]]
-        listing = "\n".join(f"[{i+1}] ({p['source']}) {p['title']} :: {p['summary'][:250]}"
-                            for i, p in enumerate(pool))
-        n = cfg["claude_picks"]
-        prompt = (
-            "Researcher profile: " + cfg["profile"] + "\n\n"
-            f"Below are today's new arXiv papers. Pick the {n} most interesting ones for this person. "
-            "Do not only pick papers close to their own research: also include conceptually interesting "
-            "papers in their fields with a new idea, a surprising result, or a good review or lecture notes, "
-            "that someone with their background can follow. Always include papers directly related to their "
-            "research if there are any.\n"
-            "Write exactly one line per pick in this format and nothing else:\n"
-            "N | Why it is interesting (1-2 sentences, English) | Easy/Medium/Advanced\n\n" + listing)
-        try:
-            r = subprocess.run(["claude", "-p", prompt], capture_output=True, text=True, timeout=600)
-            for line in r.stdout.splitlines():
-                parts = [x.strip() for x in line.split("|")]
-                if len(parts) >= 3 and parts[0].strip("[]. ").isdigit():
-                    i = int(parts[0].strip("[]. ")) - 1
-                    if 0 <= i < len(pool):
-                        level = parts[-1].replace("Level:", "").strip()
-                        store.set_pick(pool[i]["id"], parts[1], level)
-                        new["picks"].append(dict(pool[i], why=parts[1], level=level))
-        except Exception as e:
-            log(f"claude: {e}")
+        new["picks"] = curate(cfg, store, new["papers"], log)
 
     # "For you": the best few keyword matches that are not already picks
     picked = {p["id"] for p in new["picks"]}
@@ -372,6 +381,93 @@ def run_fetch(cfg, store, log=print):
     store.set_meta("last_fetch", time.time())
     store.prune()
     return new
+
+
+def _first_sentence(text, limit=220):
+    m = re.match(r"(.+?[.!?])(\s|$)", text or "")
+    s = m.group(1) if m else (text or "")
+    return s[:limit]
+
+
+def _ask_claude(prompt, log, timeout=600):
+    try:
+        r = subprocess.run(["claude", "-p", prompt], capture_output=True, text=True, timeout=timeout)
+        if r.returncode != 0:
+            log(f"claude: {r.stderr.strip()[:300]}")
+        return r.stdout
+    except Exception as e:
+        log(f"claude: {e}")
+        return ""
+
+
+def curate(cfg, store, papers, log=print):
+    """Choose and rank the day's picks with Claude.
+
+    Stage 1 skims every new paper (title + first sentence) and shortlists candidates.
+    Stage 2 reads the shortlist's full abstracts and returns ranked picks with reasons.
+    """
+    n_pick = int(cfg.get("claude_picks", 8))
+    n_short = max(n_pick, int(cfg.get("claude_shortlist", 25)))
+    liked, disliked = store.feedback()
+    taste = ""
+    if liked:
+        taste += "\nPapers this reader saved recently (they liked these):\n" + "\n".join("- " + t for t in liked)
+    if disliked:
+        taste += "\nPicks this reader deleted (less interested in these):\n" + "\n".join("- " + t for t in disliked)
+    profile = "Reader profile: " + cfg.get("profile", "") + "\n" + taste + "\n\n"
+    taste_rule = ("Do not only pick papers close to their own research: also include conceptually interesting "
+                  "papers with a new idea, a surprising or important result, or a good review or lecture notes, "
+                  "that someone with their background can follow. Always include papers directly related to "
+                  "their research if there are any. ")
+
+    # stage 1: skim everything
+    listing = "\n".join(f"[{i+1}] ({p['source']}) {p['title']} :: {_first_sentence(p['summary'])}"
+                        for i, p in enumerate(papers))
+    out = _ask_claude(
+        profile + f"Step 1 of 2. Below are all of today's new arXiv papers (title and first sentence). "
+        f"Shortlist up to {n_short} that could be worth this reader's time. " + taste_rule +
+        "Answer with the numbers only, separated by commas, and nothing else.\n\n" + listing, log)
+    seen, shortlist = set(), []
+    for tok in re.findall(r"\d+", out):
+        i = int(tok) - 1
+        if 0 <= i < len(papers) and i not in seen:
+            seen.add(i)
+            shortlist.append(papers[i])
+    if not shortlist:
+        log("claude: no shortlist, falling back to keyword ranking")
+        shortlist = sorted(papers, key=lambda p: -p["score"])
+    shortlist = shortlist[:n_short]
+
+    # stage 2: read the shortlist in full and rank
+    listing = "\n\n".join(f"[{i+1}] ({p['source']}) {p['title']}\nAuthors: {p['authors'][:200]}\n"
+                          f"Abstract: {p['summary']}" for i, p in enumerate(shortlist))
+    out = _ask_claude(
+        profile + f"Step 2 of 2. Below are shortlisted new arXiv papers with full abstracts. Choose the "
+        f"{n_pick} best for this reader and rank them, most worth reading first. " + taste_rule +
+        "Write exactly one line per pick, in rank order, in this format and nothing else:\n"
+        "N | Why it is interesting for this reader (1-2 sentences, English) | Easy/Medium/Advanced\n\n" + listing,
+        log)
+    picks, used = [], set()
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split("|")]
+        if len(parts) >= 3 and parts[0].strip("[]. ").isdigit():
+            i = int(parts[0].strip("[]. ")) - 1
+            if 0 <= i < len(shortlist) and i not in used and len(picks) < n_pick:
+                used.add(i)
+                level = parts[-1].replace("Level:", "").strip()
+                store.set_pick(shortlist[i]["id"], parts[1], level, rank=len(picks) + 1)
+                picks.append(dict(shortlist[i], why=parts[1], level=level))
+    return picks
+
+
+def recurate(log=print):
+    """Re-run the selection on the most recent day's papers (e.g. after changing the profile)."""
+    cfg, store = load_conf(), Store(DB)
+    papers = store.latest_papers()
+    if not papers:
+        return []
+    store.clear_picks([p["id"] for p in papers])
+    return curate(cfg, store, papers, log)
 
 
 # ----------------------------------------------------------------- background service
@@ -1452,6 +1548,14 @@ if __name__ == "__main__":
             print(locked_fetch(load_conf(), Store(DB)) and "done")
     elif "--quit" in a:
         print("stopped" if call_daemon("Quit") else "Background service is not running.")
+    elif "--recurate" in a:
+        picks = recurate(lambda m: print(m, file=sys.stderr))
+        for i, p in enumerate(picks, 1):
+            print(f"{i}. {p['title']}  [{p['level']}]\n   {p['why']}")
+        if not picks:
+            print("No picks (is Claude Code installed and signed in?)")
+        st = Store(DB)
+        write_unread(st, load_conf())
     elif "--restore" in a:
         st = Store(DB)
         n = st.restore_latest()
