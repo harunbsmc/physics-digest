@@ -20,7 +20,7 @@ import xml.etree.ElementTree as ET
 HOME = os.path.expanduser("~")
 CONF = os.path.join(HOME, ".config/physics-digest/config.json")
 DB = os.path.join(HOME, ".local/share/physics-digest/items.db")
-__version__ = "1.1.0"
+__version__ = "1.0.0"
 ICON = os.path.join(HOME, ".local/share/icons/physics-digest.svg")
 CACHE = os.path.join(HOME, ".cache/physics-digest")
 SELF = os.path.realpath(__file__)
@@ -61,7 +61,7 @@ def load_conf():
 TAB_WHERE = {
     "picks": "kind='paper' AND pick=1",
     "foryou": "kind='paper' AND featured=1",
-    "news": "kind='news'",
+    "news": "kind='news' AND archived=0",
     "saved": "saved=1",
 }
 
@@ -82,21 +82,45 @@ class Store:
         for col, typ in (("featured", "INTEGER DEFAULT 0"), ("dismissed", "INTEGER DEFAULT 0"),
                          ("saved", "INTEGER DEFAULT 0"), ("note", "TEXT DEFAULT ''"),
                          ("explain", "TEXT DEFAULT ''"), ("bibtex", "TEXT DEFAULT ''"),
-                         ("pick_rank", "INTEGER DEFAULT 0")):
+                         ("pick_rank", "INTEGER DEFAULT 0"), ("archived", "INTEGER DEFAULT 0")):
             try:
                 self.db.execute(f"ALTER TABLE items ADD COLUMN {col} {typ}")
             except sqlite3.OperationalError:
                 pass
         self.db.commit()
+        if self.db.execute("SELECT value FROM meta WHERE key='schema'").fetchone() is None:
+            self._upgrade_v2()
+
+    def _upgrade_v2(self):
+        """One-time repair of databases from pre-release versions: accents in names, news bylines, news over the daily cap."""
+        cur = self.db.execute("SELECT id, title, authors, kind, summary FROM items")
+        for item_id, title, authors, kind, summary in cur.fetchall():
+            if kind == "news":
+                byline, body = clean_news(summary)
+                self.db.execute("UPDATE items SET summary=?, authors=? WHERE id=?", (body, byline, item_id))
+            else:
+                self.db.execute("UPDATE items SET title=?, authors=? WHERE id=?",
+                                (detex(title), detex(authors), item_id))
+        cap = int(load_conf().get("news_per_day", 2))
+        days = {}
+        for item_id, added, saved in self.db.execute(
+                "SELECT id, added, saved FROM items WHERE kind='news' ORDER BY rowid"):
+            day = time.strftime("%Y-%m-%d", time.localtime(added))
+            days[day] = days.get(day, 0) + 1
+            if days[day] > cap and not saved:
+                self.db.execute("UPDATE items SET archived=1, read=1 WHERE id=?", (item_id,))
+        self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('schema', '2')")
+        self.db.commit()
 
     def add(self, d):
         with self.lock:
             cur = self.db.execute(
-                "INSERT OR IGNORE INTO items(id,kind,source,title,link,authors,summary,score,tags,added,read)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO items(id,kind,source,title,link,authors,summary,score,tags,added,read,archived)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (d["id"], d["kind"], d.get("source", ""), d.get("title", ""), d.get("link", ""),
                  d.get("authors", ""), d.get("summary", ""), d.get("score", 0),
-                 ", ".join(d.get("tags", [])), time.time(), 1 if d.get("archived") else 0))
+                 ", ".join(d.get("tags", [])), time.time(), 1 if d.get("archived") else 0,
+                 1 if d.get("archived") else 0))
             self.db.commit()
             return cur.rowcount == 1
 
@@ -154,7 +178,7 @@ class Store:
             self.db.execute(f"UPDATE items SET {field}=? WHERE id=?", (value, item_id))
             self.db.commit()
 
-    SURFACED = "(pick=1 OR featured=1 OR kind='news')"
+    SURFACED = "(pick=1 OR featured=1 OR (kind='news' AND archived=0))"
 
     def _latest_day_bounds(self):
         r = self.db.execute(f"SELECT MAX(added) FROM items WHERE {self.SURFACED}").fetchone()[0]
@@ -203,7 +227,7 @@ class Store:
     def unread(self, min_score):
         with self.lock:
             return self.db.execute(
-                "SELECT COUNT(*) FROM items WHERE read=0 AND dismissed=0 AND (kind='news' OR pick=1 OR featured=1)"
+                "SELECT COUNT(*) FROM items WHERE read=0 AND dismissed=0 AND archived=0 AND (kind='news' OR pick=1 OR featured=1)"
             ).fetchone()[0]
 
     def query(self, tab, search, min_score=0):
@@ -295,6 +319,52 @@ def clean(s):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html.unescape(s or ""))).strip()
 
 
+_ACCENTS = {"'": "\u0301", "`": "\u0300", '"': "\u0308", "^": "\u0302", "~": "\u0303", "=": "\u0304",
+            ".": "\u0307", "c": "\u0327", "v": "\u030c", "u": "\u0306", "H": "\u030b", "k": "\u0328", "r": "\u030a"}
+_LETTERS = {"o": "ø", "O": "Ø", "l": "ł", "L": "Ł", "ss": "ß", "ae": "æ", "AE": "Æ", "oe": "œ", "OE": "Œ",
+            "aa": "å", "AA": "Å", "i": "ı", "j": "ȷ"}
+
+
+def detex(text):
+    """Turn LaTeX accent commands in names and titles into real letters: C\\'ardenas -> Cárdenas.
+    Math between $...$ is left alone."""
+    import unicodedata
+    if not text or "\\" not in text:
+        return text
+
+    def fix(part):
+        part = re.sub(r"\\([a-zA-Z]{1,2})\{\}|\{\\([a-zA-Z]{1,2})\}|\\([a-zA-Z]{1,2})(?![a-zA-Z])",
+                      lambda m: _LETTERS.get(next(g for g in m.groups() if g), m.group(0)), part)
+        pat = r"\{?\\([\'`\"^~=.]|[cvuHkr](?=[\s{]))\s*\{?\s*(\\[ij]|[A-Za-z])\s*\}?\}?"
+
+        def acc(m):
+            base = m.group(2)
+            base = {"\\i": "i", "\\j": "j"}.get(base, base)
+            return unicodedata.normalize("NFC", base + _ACCENTS[m.group(1)])
+        part = re.sub(pat, acc, part)
+        return part.replace("{", "").replace("}", "")
+    pieces = re.split(r"(\$[^$]*\$)", text)
+    return "".join(pc if pc.startswith("$") else fix(pc) for pc in pieces)
+
+
+def clean_news(raw):
+    """(authors, summary) from a news feed description, without bylines and publication stamps."""
+    text = html.unescape(raw or "")
+    text = re.sub(r"(?i)<br\s*/?>|</p>|</div>", "\n", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    lines = [re.sub(r"\s+", " ", l).strip() for l in text.split("\n")]
+    lines = [l for l in lines if l]
+    authors = ""
+    if len(lines) > 1 and lines[0].lower().startswith("author(s):"):
+        authors = lines.pop(0)[10:].strip()
+    body = " ".join(lines)
+    m = re.match(r"(?i)author\(s\):\s*", body)
+    if m and not authors:
+        body = body[m.end():]
+    body = re.sub(r"\s*\[[^\]]*\]\s*Published\s.*$", "", body).strip()
+    return authors, body
+
+
 def norm(t):
     return re.sub(r"[\u2010-\u2015\u2212]", "-", (t or "").lower())
 
@@ -323,9 +393,9 @@ def run_fetch(cfg, store, log=print):
                 kind = m.group(1).lower() if m else "new"
             if kind not in ("new", "cross") or not link:
                 continue
-            title = clean(it.get("title", ""))
+            title = detex(clean(it.get("title", "")))
             abstract = desc.split("Abstract:", 1)[-1].strip()
-            authors = clean(it.get("creator", ""))
+            authors = detex(clean(it.get("creator", "")))
             text = norm(title + " " + abstract)
             tags, score = [], 0
             for k, w in weighted:
@@ -369,9 +439,9 @@ def run_fetch(cfg, store, log=print):
             nid = it.get("link") or it.get("guid") or it.get("id")
             if not nid:
                 continue
+            byline, body = clean_news(it.get("description") or it.get("summary") or "")
             d = dict(id=nid, kind="news", source=name, title=clean(it.get("title", "")),
-                     link=it.get("link", nid),
-                     summary=clean(it.get("description") or it.get("summary") or "")[:400],
+                     link=it.get("link", nid), authors=byline, summary=body[:400],
                      archived=news_left <= 0)
             if store.add(d) and news_left > 0:
                 new["news"].append(d)
